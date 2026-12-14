@@ -93,6 +93,7 @@ function marketDay(c){
  for(let j=0;j<=400;j++){let v=lower+j*(upper-lower)/400;if(v>=low&&v<=high)pts.push(v)}
  return [...new Set(pts)].sort((a,b)=>a-b)
  })
+ function solve(states){
  let costs=[0],parents=[]
  for(let i=0;i<N;i++){
  const q=periods[i],start=states[i],next=states[i+1],nextCost=new Float64Array(next.length).fill(Infinity),prev=new Int32Array(next.length)
@@ -111,6 +112,23 @@ function marketDay(c){
  if(!Number.isFinite(costs[0]))infeasible()
  const optimal=[...ref]
  for(let i=N-1,k=0;i>=0;i--){k=parents[i][k];optimal[i]=states[i][k]}
+ return optimal
+ }
+ let optimal=solve(states)
+ // Preserve feasible schedules while refining near the best dispatch.
+ for(const factor of [8,64,512]){
+  const spacing=(upper-lower)/(400*factor)
+  const fine=optimal.map((v,i)=>{
+   if(!i||i===N)return [v]
+   const [low,high]=band[i],pts=[low,high,ref[i],v]
+   for(let j=-128;j<=128;j++){
+    const z=v+spacing*j
+    if(z>low&&z<high)pts.push(z)
+   }
+   return [...new Set(pts)].sort((a,b)=>a-b)
+  })
+  optimal=solve(fine)
+ }
  function evaluate(path){
  const rows=periods.map((q,i)=>{
  const {load,pv,price,hour,net}=q,base=Math.max(0,net),p=power(path[i+1]-path[i]),charge=Math.max(0,-p)/4,discharge=Math.max(0,p)/4,grid=Math.max(0,net-p),out=Math.max(0,p-base),pvCharge=Math.min(4*charge,Math.max(0,-net)),spill=Math.max(0,-net-pvCharge)
@@ -246,7 +264,7 @@ $('#output').innerHTML=`${c.series||c.mode==='arbitrage'?marketInfo(c,scenarioRe
 ${c.mode==='peak'?'<p>Site load is total demand before PV and battery supply. Both grid curves include PV.</p><p class="'+(miss?'note':'')+'">'+(miss?'Grid import exceeded the target for '+miss*15+' minutes. Peak excess was '+fmt(peak('grid')-c.cap)+' kW.':'Grid import stayed within the '+c.cap+' kW target all day.')+'</p>':''}</article>
 <article><h2>Daily energy balance</h2><div class=table><table><tr><th>Metric</th><th>Without battery</th><th>With battery</th></tr>${[[c.mode==='arbitrage'?'Net cost incl. wear':'Import cost',euro(base),euro(cost)],['PV curtailed',fmt(rows.reduce((s,r)=>s+Math.max(0,r.pv-r.load)/4,0)),fmt(total('spill')/4)],['Energy charged','—',fmt(total('charge'))],['Energy discharged','—',fmt(total('discharge'))],['Conversion losses','—',fmt(total('loss'))],['Stored energy change','—',fmt((last.soc-c.initial)*c.capacity/100)]].map(([n,b,a],i)=>'<tr><td>'+n+(i?' (kWh)':'')+'</td><td>'+b+'</td><td>'+a+'</td></tr>').join('')}</table></div>
 <p>Savings compare one delivery day. A lower final SOC uses stored energy from before the day. A higher final SOC leaves energy for later.</p>
-<details><summary>Model assumptions</summary>${c.mode==='arbitrage'?'The optimizer uses dynamic programming over 400 energy increments plus reference and constraint states. It assumes perfect forecasts. Battery exports earn the import price. PV serves demand first. Equivalent cycles use DC discharge divided by rated energy. The no-battery reference assumes unconstrained imports.':'Grid export is disabled.'} Unused PV is curtailed. The same AC power limit applies in both directions. Each direction uses the square root of the round-trip efficiency. Positive battery power means discharge. Auxiliary loads, network fees, taxes and demand charges are excluded. ${c.mode==='arbitrage'?'Wear is a user-defined cost per AC MWh discharged. The final SOC is enforced.':'No wear cost or final SOC constraint is applied.'}</details></article>`
+<details><summary>Model assumptions</summary>${c.mode==='arbitrage'?'The optimizer uses dynamic programming over 400 initial energy increments followed by three local refinements, including feasible benchmark states. It assumes perfect forecasts. Battery exports earn the import price. PV serves demand first. Equivalent cycles use DC discharge divided by rated energy. The no-battery reference assumes unconstrained imports.':'Grid export is disabled.'} Unused PV is curtailed. The same AC power limit applies in both directions. Each direction uses the square root of the round-trip efficiency. Positive battery power means discharge. Auxiliary loads, network fees, taxes and demand charges are excluded. ${c.mode==='arbitrage'?'Wear is a user-defined cost per AC MWh discharged. The final SOC is enforced.':'No wear cost or final SOC constraint is applied.'}</details></article>`
 bindReplay()
 $('#simSeries').value=view
 $('#simSeries').onchange=e=>{
