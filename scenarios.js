@@ -1,61 +1,231 @@
+const sampleDE={"license_info":"CC BY 4.0 (creativecommons.org/licenses/by/4.0) from Bundesnetzagentur | SMARD.de","unix_seconds":[1797202800,1797203700,1797204600,1797205500,1797206400,1797207300,1797208200,1797209100,1797210000,1797210900,1797211800,1797212700,1797213600,1797214500,1797215400,1797216300,1797217200,1797218100,1797219000,1797219900,1797220800,1797221700,1797222600,1797223500,1797224400,1797225300,1797226200,1797227100,1797228000,1797228900,1797229800,1797230700,1797231600,1797232500,1797233400,1797234300,1797235200,1797236100,1797237000,1797237900,1797238800,1797239700,1797240600,1797241500,1797242400,1797243300,1797244200,1797245100,1797246000,1797246900,1797247800,1797248700,1797249600,1797250500,1797251400,1797252300,1797253200,1797254100,1797255000,1797255900,1797256800,1797257700,1797258600,1797259500,1797260400,1797261300,1797262200,1797263100,1797264000,1797264900,1797265800,1797266700,1797267600,1797268500,1797269400,1797270300,1797271200,1797272100,1797273000,1797273900,1797274800,1797275700,1797276600,1797277500,1797278400,1797279300,1797280200,1797281100,1797282000,1797282900,1797283800,1797284700,1797285600,1797286500,1797287400,1797288300],"price":[179.62,175.38,170.39,164.24,172.78,168.98,166,164.99,163.4,160.06,160.14,159.3,160.66,154.39,157.04,157.06,158.81,157.99,154.05,164.63,154.4,150.18,160.76,172.25,152.22,186.18,213.62,226.68,225.35,250,285.58,267,252.54,252.02,245.32,244.99,256.62,255.43,260.57,253.34,257.54,249.39,254.2,251.3,253.75,257.27,256.92,246.29,227.13,250,232.11,230.77,219.9,212.78,209.63,205.15,215.88,209.75,210.22,205.1,216.33,213.67,211.9,210.13,207.85,208.64,210.19,200.01,244.91,223.17,223.31,220.07,219,204.66,204.34,200.88,204.05,200.01,200,185.39,181.59,171.6,167.34,159.29,178.74,172.78,171.32,157.46,172.36,168.56,167.6,157.84,167.69,158.08,149.57,132.28],"unit":"EUR / MWh","deprecated":false}
+const marketCache=new Map(),tz='Europe/Berlin'
+const berlinDay=t=>new Date(t).toLocaleDateString('sv-SE',{timeZone:tz})
+const plusDay=(date,n)=>new Date(Date.parse(date)+86400000*n).toISOString().slice(0,10)
+const berlinClock=t=>new Date(t).toLocaleTimeString('en-GB',{timeZone:tz,hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+function midnight(date){
+ const utc=Date.parse(date)
+ for(const h of [1,2])if(berlinClock(utc-h*3600000)==='00:00')return utc/1000-h*3600
+ throw Error('Select a valid German delivery date.')
+}
+function priceSeries(payload,date){
+ const start=midnight(date),end=midnight(plusDay(date,1))
+ if(!/CC BY 4\.0/i.test(payload.license_info)||!/^EUR\/MWh$/i.test((payload.unit||'').replace(/\s/g,'')))throw Error('Unsupported price unit or data licence.')
+ const ticks=payload.unix_seconds,prices=payload.price
+ if(!Array.isArray(ticks)||!Array.isArray(prices)||ticks.length!==prices.length)throw Error('Unexpected price response.')
+ const pairs=new Map()
+ ticks.forEach((s,i)=>{if(s>=start&&s<end){if(pairs.has(s))throw Error('Duplicate market interval.');pairs.set(s,prices[i])}})
+ const hourly=date<'2025-10-01'&&pairs.size===(end-start)/3600
+ const points=[]
+ for(let s=start;s<end;s+=900){
+ const price=pairs.get(hourly?s-(s-start)%3600:s)
+ if(!Number.isFinite(price))throw Error('No complete price series for '+date+'. Tomorrow’s auction may still be pending. Try an earlier day.')
+ const label=berlinClock(s*1000),hour=+label.slice(0,2)+Number(label.slice(3))/60
+ points.push({price,label,hour,utc:new Date(s*1000).toISOString()})
+ }
+ return {points,date,hourly}
+}
+async function loadPrices(c){
+ if(c.source==='fixed')return null
+ if(c.source==='sample')return {...priceSeries(sampleDE,'2026-12-14'),snapshot:true}
+ let today=berlinDay(Date.now()),date=c.source==='today'?today:c.source==='tomorrow'?plusDay(today,1):c.delivery
+ if(!date||date>plusDay(today,1))throw Error('Select a delivery date up to tomorrow.')
+ if(marketCache.has(date)&&Date.now()-marketCache.get(date).fetched<900000)return marketCache.get(date)
+ const monday=plusDay(date,-((new Date(date).getUTCDay()+6)%7))
+ const freq=date<'2025-10-01'?'hour':'quarterhour'
+ const path='https://www.smard.de/app/chart_data/4169/DE-LU/4169_DE-LU_'+freq+'_'+midnight(monday)*1000+'.json'
+ const get=async url=>{
+  const response=await fetch(url,{signal:AbortSignal.timeout(10000),credentials:'omit',referrerPolicy:'no-referrer'})
+  if(!response.ok)throw Error('HTTP '+response.status)
+  return response.json()
+ }
+ let result
+ try{
+  const {series}=await get(path)
+  if(!Array.isArray(series))throw Error('Unavailable market series.')
+  const point=priceSeries({unix_seconds:series.map(r=>r[0]/1000),price:series.map(r=>r[1]),unit:'EUR/MWh',license_info:'CC BY 4.0'},date)
+  result={...point,direct:true}
+ }catch{
+  try{
+   let url='https://api.energy-charts.info/price?bzn=DE-LU'
+   if(date!==today)url+='&start='+midnight(date)+'&end='+(midnight(plusDay(date,1))-1)
+   result=priceSeries(await get(url),date)
+  }catch{
+   throw Error('Could not load a complete DE–LU day for '+date+'. '+(date>today?'Tomorrow’s prices may not be published yet. ':'')+'Try a different date or select the saved market sample.')
+  }
+ }
+ result.fetched=Date.now();marketCache.set(date,result)
+ return result
+}
+function marketDay(c){
+ const fixed=runDay({...c,mode:'tariff'}).rows
+ const source=c.series?.points||fixed.map((d,i)=>({hour:d.hour,price:d.price,label:clock(i)}))
+ const eta=Math.sqrt(c.rte/100),lower=c.capacity*c.low/100,upper=c.capacity*c.high/100,origin=c.capacity*c.initial/100,goal=c.capacity*c.finalSOC/100
+ const periods=source.map(pt=>{
+ const {load,pv}=fixed[Math.round(pt.hour*4)],net=load-pv
+ // Solar serves demand first. Surplus can charge the battery or be curtailed.
+ const pMin=Math.max(-c.power,net-c.importLimit),pMax=Math.min(c.power,Math.max(0,net)+c.exportLimit)
+ if(pMin>pMax+1e-8)throw Error('Import limit cannot supply demand at '+pt.label+'. Increase the import limit or battery power.')
+ const delta=p=>p>=0?-p/(4*eta):-p*eta/4
+ return {...pt,load,pv,net,lo:delta(pMax),hi:delta(pMin)}
+ })
+ const N=periods.length,band=Array(N+1);band[N]=[goal,goal]
+ const infeasible=()=>{throw Error('No feasible dispatch. Check final SOC, grid limits, battery power and capacity.')}
+ for(let i=N-1;i>=0;i--){
+ const q=periods[i],lo=Math.max(lower,band[i+1][0]-q.hi),hi=Math.min(upper,band[i+1][1]-q.lo)
+ if(lo>hi+1e-8)infeasible()
+ band[i]=[lo,hi]
+ }
+ if(origin<band[0][0]-1e-8||origin>band[0][1]+1e-8)infeasible()
+ const power=d=>d>=0?-4*d/eta:-4*d*eta
+ const ref=[origin]
+ for(let i=0;i<N;i++){
+ const q=periods[i],e=ref[i],wanted=q.hour<6?-c.power:q.net<0?q.net:q.hour>=16&&q.hour<21?Math.min(q.net,c.power):0
+ const z=e-(wanted<0?wanted*eta:wanted/eta)/4
+ ref.push(Math.max(band[i+1][0],e+q.lo,Math.min(z,band[i+1][1],e+q.hi)))
+ }
+ // Dynamic programming over energy states. Include the feasible reference
+ // path and terminal bounds, so rounding cannot exclude the benchmark.
+ const states=band.map(([low,high],i)=>{
+ if(i===0)return [origin]
+ if(i===N)return [goal]
+ const pts=[low,high,ref[i]]
+ for(let j=0;j<=400;j++){let v=lower+j*(upper-lower)/400;if(v>=low&&v<=high)pts.push(v)}
+ return [...new Set(pts)].sort((a,b)=>a-b)
+ })
+ let costs=[0],parents=[]
+ for(let i=0;i<N;i++){
+ const q=periods[i],start=states[i],next=states[i+1],nextCost=new Float64Array(next.length).fill(Infinity),prev=new Int32Array(next.length)
+ for(let j=0;j<start.length;j++){
+ if(!Number.isFinite(costs[j]))continue
+ for(let k=0;k<next.length;k++){
+ const d=next[k]-start[j]
+ if(d<q.lo-1e-9)continue
+ if(d>q.hi+1e-9)break
+ const p=power(d),exchange=Math.max(0,q.net-p)-Math.max(0,p-Math.max(0,q.net))
+ const cost=costs[j]+(exchange*q.price+c.wear*Math.max(0,p))/4000
+ if(cost<nextCost[k]){nextCost[k]=cost;prev[k]=j}
+ }}
+ costs=nextCost;parents.push(prev)
+ }
+ if(!Number.isFinite(costs[0]))infeasible()
+ const optimal=[...ref]
+ for(let i=N-1,k=0;i>=0;i--){k=parents[i][k];optimal[i]=states[i][k]}
+ function evaluate(path){
+ const rows=periods.map((q,i)=>{
+ const {load,pv,price,hour,net}=q,base=Math.max(0,net),p=power(path[i+1]-path[i]),charge=Math.max(0,-p)/4,discharge=Math.max(0,p)/4,grid=Math.max(0,net-p),out=Math.max(0,p-base),pvCharge=Math.min(4*charge,Math.max(0,-net)),spill=Math.max(0,-net-pvCharge)
+ const purchase=grid*price/4000,sales=out*price/4000,wearCost=discharge*c.wear/1000
+ return {hour,load,pv,base,grid,p,soc:path[i+1]*100/c.capacity,price,charge,discharge,loss:charge*(1-eta)+discharge*(1/eta-1),spill,baseCost:base*price/4000,cost:purchase-sales+wearCost,direct:Math.min(load,pv),pvCharge,used:pv-spill,request:p,out,purchase,sales,wearCost}
+ })
+ return {rows,total:k=>rows.reduce((s,r)=>s+r[k],0),peak:k=>Math.max(...rows.map(r=>r[k]))}
+ }
+ return {...evaluate(optimal),benchmark:evaluate(ref)}
+}
+function scenarioDay(c){
+ if(c.mode==='arbitrage')return marketDay(c)
+ if(!c.series)return runDay(c)
+ if(c.series.points.length!==96)throw Error('For a 23 or 25-hour clock-change day, use Energy arbitrage.')
+ const result=runDay(c)
+ result.rows.forEach((r,i)=>{r.price=c.series.points[i].price;r.baseCost=r.price*r.base/4000;r.cost=r.price*r.grid/4000})
+ return result
+}
+function stampInterval(i){return i>=daySteps?'24:00':(config.series?.points[i].label||clock(i))+(daySteps===100&&i>=8&&i<16?(i<12?' CEST':' CET'):'')}
+function marketInfo(c,r){
+ const v=r.rows.map(x=>x.price),a=c.series,b=r.benchmark
+ let html='<article class="marketInfo"><div class=row><b>'+(a?'DE–LU day-ahead · '+a.date+(a.snapshot?' · Saved sample':''):'Fixed time-of-use tariff')+'</b><strong>'+Math.min(...v).toFixed(2)+' to '+Math.max(...v).toFixed(2)+' €/MWh</strong></div>'
+ if(a)html+='<p>'+v.length+' × 15 min · Berlin time'+(a.hourly?' · Hourly prices repeated across quarters':'')+' · Wholesale prices from <a target="_blank" rel="noopener" href="https://www.smard.de/">Bundesnetzagentur | SMARD.de</a>'+(a.direct?'':' via <a href="https://api.energy-charts.info/" target="_blank" rel="noopener">Fraunhofer ISE Energy-Charts</a>')+' · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a></p>'
+ if(b){
+ const line=(n,u,f)=>'<tr><td>'+n+'</td>'+[b,r].map(x=>'<td>'+(u==='€'?euro(f(x)):fmt(f(x))+' '+u)+'</td>').join('')+'</tr>'
+ html+='<h3>Daily dispatch comparison</h3><div class=table><table><tr><th>Metric</th><th>Time-of-use</th><th>Arbitrage</th></tr>'+
+ line('Grid purchases','€',x=>x.total('purchase'))+line('Export revenue','€',x=>x.total('sales'))+line('Battery wear','€',x=>x.total('wearCost'))+line('Net cost','€',x=>x.total('cost'))+line('Savings vs no battery','€',x=>x.total('baseCost')-x.total('cost'))+line('AC discharged','kWh',x=>x.total('discharge'))+line('Equivalent cycles','EFC',x=>x.total('discharge')/Math.sqrt(c.rte/100)/c.capacity)+line('Closing SOC','%',x=>x.rows.at(-1).soc)+'</table></div><p>Both strategies use the same prices, grid limits and SOC endpoints. Time-of-use prioritizes overnight charging and evening load coverage, adjusting to reach the final SOC. Savings include avoided purchases and export revenue less battery wear.</p>'
+ }
+ return html+'</article>'
+}
+
 const priorRender=render,priorResize=window.onresize
 $('nav').insertAdjacentHTML('beforeend','<button id=scenarios>Scenarios</button>')
 $('#scenarios').onclick=()=>go(3)
 $('.tools').insertAdjacentHTML('afterbegin','<button id=quickRun>▷ Simulate</button>')
 $('#quickRun').onclick=()=>go(3)
+$('#quickRun').insertAdjacentHTML('beforebegin','<button id=marketJump>Day-ahead</button>')
+$('#marketJump').onclick=()=>{go(3);$('#marketPreset').click()}
 document.head.insertAdjacentHTML('beforeend',`<style>
-#quickRun{color:#235ff1}.simlayout{display:grid;grid-template-columns:310px minmax(0,1fr);gap:18px;align-items:start;margin-bottom:32px}.simlayout article{padding:18px}.simlayout label{display:block;color:#526078;font-size:12px;min-width:0}.simlayout input,.simlayout select{display:block;margin-top:6px;width:100%;padding:8px;color:#18263c;font-size:14px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}.simlayout h3{margin:18px 0 11px;border-top:1px solid #e6ebf2;padding-top:16px;font-size:14px}.simlayout p{line-height:1.5}.simlayout .cards{gap:12px}.simlayout .cards article{padding:16px}.simlayout .num{font-size:clamp(20px,1.9vw,30px);margin-top:11px;letter-spacing:-.7px}.simlayout small{font-size:14px}.simlayout .row{flex-wrap:wrap}.simlayout .chart{height:245px}.simlayout .legend{flex-wrap:wrap;font-size:12px;color:#526078}.key{display:inline-flex;align-items:center;gap:6px}.simlayout .legend .line{display:inline-block}#output{min-width:0}#output article+article:not(.cards article){margin-top:16px}#output .cards article{margin-top:0}.simlayout .primary{width:100%;margin-top:16px}#simError{color:#a44920}.simlayout .tip{z-index:3}.simlayout details{margin-top:16px;line-height:1.55;font-size:13px;color:#526078}.simlayout summary{cursor:pointer;color:#235ff1}#runDesc{max-width:750px;line-height:1.45}#simForm{scroll-margin:20px}#output{scroll-margin:15px}.simlayout .label{font-size:13px}.simlayout th,.simlayout td{padding:11px}.simlayout .note{color:#9e4c0a;background:#fff5e3;padding:10px;border-radius:8px}
+.sourceBox{background:#edf4ff;padding:11px;margin:12px 0;border-radius:10px}.sourceBox p{font-size:12px}.sourceBox label+label{margin-top:8px}.marketInfo{margin-bottom:16px}.marketInfo strong,.marketInfo a,#marketPreset{color:#2255ba}.marketInfo a{text-decoration:underline}#output .marketInfo table{margin-top:6px}#output .marketInfo td,#output .marketInfo th{padding:7px}#quickRun{color:#235ff1}.simlayout{display:grid;grid-template-columns:310px minmax(0,1fr);gap:18px;align-items:start;margin-bottom:32px}.simlayout article{padding:18px}.simlayout label{display:block;color:#526078;font-size:12px;min-width:0}.simlayout input,.simlayout select{display:block;margin-top:6px;width:100%;padding:8px;color:#18263c;font-size:14px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}.simlayout h3{margin:18px 0 11px;border-top:1px solid #e6ebf2;padding-top:16px;font-size:14px}.simlayout p{line-height:1.5}.simlayout .cards{gap:12px}.simlayout .cards article{padding:16px}.simlayout .num{font-size:clamp(20px,1.9vw,30px);margin-top:11px;letter-spacing:-.7px}.simlayout small{font-size:14px}.simlayout .row{flex-wrap:wrap}.simlayout .chart{height:245px}.simlayout .legend{flex-wrap:wrap;font-size:12px;color:#526078}.key{display:inline-flex;align-items:center;gap:6px}.simlayout .legend .line{display:inline-block}#output{min-width:0}#output article+article:not(.cards article){margin-top:16px}#output .cards article{margin-top:0}.simlayout .primary{width:100%;margin-top:16px}#simError{color:#a44920}.simlayout .tip{z-index:3}.simlayout details{margin-top:16px;line-height:1.55;font-size:13px;color:#526078}.simlayout summary{cursor:pointer;color:#235ff1}#runDesc{max-width:750px;line-height:1.45}#simForm{scroll-margin:20px}#output{scroll-margin:15px}.simlayout .label{font-size:13px}.simlayout th,.simlayout td{padding:11px}.simlayout .note{color:#9e4c0a;background:#fff5e3;padding:10px;border-radius:8px}
 @media(max-width:1190px){.simlayout .cards{grid-template-columns:1fr 1fr}.bar{gap:20px}.heading{flex-wrap:wrap}}
 @media(max-width:800px){nav{gap:0;justify-content:space-between;font-size:13px}.simlayout{display:block}#output{margin-top:16px}.simlayout .cards article{padding:12px}.simlayout .num{font-size:21px}}
 </style>`)
-let config={mode:'peak',profile:'evening',capacity:200,power:100,initial:50,rte:92,low:10,high:95,load:22,solar:10,cap:10,off:80,on:220,cs:0,ce:5,ds:16,de:21,cRate:15,dRate:18}
-const defaults={...config},modes={peak:'Peak shaving',solar:'PV self-consumption',tariff:'Time-of-use shifting',manual:'Custom schedule'},descriptions={
+let daySteps=96,priceJob=0
+let config={source:'fixed',delivery:berlinDay(Date.now()),finalSOC:50,importLimit:125,exportLimit:0,wear:12,series:null,mode:'peak',profile:'evening',capacity:200,power:100,initial:50,rte:92,low:10,high:95,load:22,solar:10,cap:10,off:80,on:220,cs:0,ce:5,ds:16,de:21,cRate:15,dRate:18}
+const defaults={...config},modes={arbitrage:'Energy arbitrage',peak:'Peak shaving',solar:'PV self-consumption',tariff:'Time-of-use shifting',manual:'Custom schedule'},descriptions={arbitrage:'Optimize dispatch against known prices. Battery export is optional. Surplus PV stays on site or is curtailed.',
  peak:'Charge from excess PV and use spare import capacity from midnight to 06:00. Discharge to limit grid demand.',
  solar:'Charge only from surplus PV. Discharge to cover remaining site demand.',
  tariff:'Charge at night and from spare PV. Discharge during the high-price window to offset site demand.',
  manual:'Set one charge and one discharge window in whole hours. Discharge is limited to site demand.'}
-const mainView={peak:'grid',solar:'site',manual:'schedule',tariff:'battery'}
+const mainView={arbitrage:'battery',peak:'grid',solar:'site',manual:'schedule',tariff:'battery'}
 let scenarioResult,view='grid',priceOpen=false
 function builder(){
 stopReplay()
 let field=(k,label,min=0,max=1000000,step='any')=>`<label>${label}<input type=number name="${k}" min="${min}" max="${max}" step="${step}" required value="${config[k]}"></label>`
 let pair=(a,b)=>'<div class=pair>'+a+b+'</div>'
 let pick=(k,label,options)=>`<label>${label}<select name="${k}">${Object.entries(options).map(([v,n])=>'<option value="'+v+'" '+(v===config[k]?'selected':'')+'>'+n+'</option>').join('')}</select></label>`
-app.innerHTML=`<div class="row heading"><div><h1>Operating scenarios</h1><p id=runDesc>Simulate 24 hours in 15-minute steps with synthetic site demand and solar generation. No file needed.</p></div><button id=simExport>↓ Export simulation</button></div>
+app.innerHTML=`<div class="row heading"><div><h1>Operating scenarios</h1><p id=runDesc>Choose Energy arbitrage for DE–LU day-ahead dispatch. Site demand and solar generation are simulated.</p></div><div class=tools><button id=marketPreset>Day-ahead prices</button><button id=simExport>↓ Export simulation</button></div></div>
 <div class=simlayout><article><form id=simForm><div class=row><h2>Scenario setup</h2><button type=button class=link id=restore>Reset</button></div><br>
 ${pick('mode','Operating strategy',modes)}<p id=explain></p>
+<div class=sourceBox>${pick('source','Electricity prices',{fixed:'Fixed time-of-use tariff',today:'DE–LU · Today',tomorrow:'DE–LU · Tomorrow',history:'DE–LU · Historical date',sample:'DE–LU · Saved 14 Dec 2026'})}
+<label id=dateBox>Delivery date<input type=date name=delivery required value="${config.delivery}" min=2018-10-01 max="${plusDay(berlinDay(Date.now()),1)}"></label><p id=priceHelp></p></div>
+<fieldset id=arbInputs style="padding:0;border:0;margin:0">${pair(field('importLimit','Max import (kW)'),field('exportLimit','Max export (kW)'))}${pair(field('finalSOC','Final SOC (%)',0,100),field('wear','Wear (€/MWh out)'))}</fieldset>
 <fieldset id=peakInputs style="padding:0;border:0;margin:12px 0">${field('cap','Grid import target (kW)')}</fieldset>
 <fieldset id=manualInputs style="padding:0;border:0;margin:0">${pair(field('cs','Charge start (h)',0,23,1),field('ce','End (h)',0,24,1))}${pair(field('ds','Discharge start (h)',0,23,1),field('de','End (h)',0,24,1))}${pair(field('cRate','Charge (kW)'),field('dRate','Discharge (kW)'))}</fieldset>
 <h3>Battery</h3>${pair(field('capacity','Capacity (kWh)',.01),field('power','Power limit (kW)',.01))}${pair(field('initial','Initial SOC (%)',0,100),field('rte','Round-trip η (%)',1,100))}${pair(field('low','Min SOC (%)',0,100),field('high','Max SOC (%)',0,100))}
 <h3>Site & tariff</h3>${pick('profile','Demand profile',{evening:'Evening peak',office:'Office hours',flat:'Constant load'})}
-${pair(field('load','Peak load (kW)'),field('solar','PV peak (kW)'))}${pair(field('off','Low (€/MWh)',-10000),field('on','High (€/MWh)',-10000))}
-<p>Low 00:00–06:00 · High 16:00–21:00<br>Other hours use the midpoint price.</p><p id=simError role=alert></p><button class=primary>▷ Run scenario</button></form></article><section id=output></section></div>`
-let f=$('#simForm')
+${pair(field('load','Peak load (kW)'),field('solar','PV peak (kW)')) }<fieldset id=fixedBox style="padding:0;border:0;margin:0">${pair(field('off' ,'Low (€/MWh)',-10000),field('on','High (€/MWh)',-10000))}
+<p>Low 00:00–06:00 · High 16:00–21:00<br>Other hours use the midpoint price.</p></fieldset><p id=simError role=alert></p><button class=primary>▷ Run scenario</button></form></article><section id=output></section></div>`
+let f=$('#simForm'),previousMode=config.mode
+$('#marketPreset').onclick=()=>{f.elements.mode.value='arbitrage';f.elements.source.value='today';f.dispatchEvent(new Event('input'));f.requestSubmit()}
 function setup(){
 let mode=f.elements.mode.value
+if(mode!==previousMode&&mode==='arbitrage'&&f.elements.source.value==='fixed')f.elements.source.value='today'
+previousMode=mode
+let src=f.elements.source.value
+$('#fixedBox').disabled=$('#fixedBox').hidden=src!=='fixed'
+$('#arbInputs').disabled=$('#arbInputs').hidden=mode!=='arbitrage'
+f.elements.delivery.disabled=$('#dateBox').hidden=src!=='history'
+$('#priceHelp').textContent=src==='fixed'?'Use the rates below.':src==='sample'?'Saved real auction prices. No network request.':'German–Luxembourg wholesale market · Berlin time. Run to fetch prices.'+(mode!=='arbitrage'?' Prices affect costs only.':'')
 $('#explain').textContent=descriptions[mode]
 for(let k of ['peak','manual']){let el=$('#'+k+'Inputs');el.disabled=el.hidden=mode!==k}}
-setup();f.oninput=()=>{stopReplay();$("#transport").hidden=true;setup();$('#simError').textContent='Run the scenario to apply changes.';$('#simExport').disabled=true;$('#output').style.opacity='.6'}
+setup();f.oninput=()=>{priceJob++;stopReplay();$("#transport").hidden=true;setup();$('#simError').textContent='Run the scenario to apply changes.';$('#simExport').disabled=true;$('#output').style.opacity='.6';$('#output').hidden=false}
 $('#restore').onclick=()=>{config={...defaults};view='grid';priceOpen=false;builder()}
-f.onsubmit=e=>{
+f.onsubmit=async e=>{
 e.preventDefault()
 let c={...config}
 for(let [k,v] of new FormData(f))c[k]=typeof config[k]==='number'?Number(v):v
-let err=m=>$('#simError').textContent=m
+const id=++priceJob
+stopReplay()
+let err=m=>{$('#simError').textContent=m;$('#output').hidden=true;$('#simError').scrollIntoView({block:'center'});$('#simExport').disabled=true}
 if(c.low>=c.high||c.initial<c.low||c.initial>c.high)return err('Set minimum SOC below maximum and initial SOC within these limits.')
-if(c.off>c.on)return err('Low tariff must be at or below high tariff.')
+if(c.source==='fixed'&&c.off>c.on)return err('Low tariff must be at or below high tariff.')
 if(c.mode==='manual'){
 let win=(h,a,b)=>a<b?h>=a&&h<b:h>=a||h<b
 if(c.cs===c.ce||c.ds===c.de)return err('Each window needs different start and end times.')
 for(let h=0;h<24;h++)if(win(h,c.cs,c.ce)&&win(h,c.ds,c.de))return err('Charge and discharge windows overlap.')}
-view=mainView[c.mode];priceOpen=c.mode==='tariff'
-config=c;$('#simError').textContent='';$('#output').style.opacity='1';$('#simExport').disabled=false;displayScenario();playDay();$('#replayCard').scrollIntoView({block:'start'})}
-$('#simExport').onclick=()=>saveCSV('BESS-'+config.mode+'-simulation',['interval_start,load_kW,pv_kW,baseline_grid_kW,grid_kW,battery_kW,end_soc_pct,price_EUR_MWh,charge_kWh,discharge_kWh,loss_kWh,curtailed_kW,baseline_EUR,cost_EUR,pv_direct_kW,pv_to_battery_kW,pv_used_kW,requested_battery_kW',...scenarioResult.rows.map((r,i)=>[clock(i),...Object.values(r).slice(1).map(v=>v.toFixed(7))].join(','))].join('\n'))
+if(c.mode==='arbitrage'&&(c.finalSOC<c.low||c.finalSOC>c.high))return err('Final SOC must lie inside the SOC limits.')
+let ready
+try{
+ $('#output').hidden=true;$('#simExport').disabled=true;$('#simError').textContent='Loading prices and calculating dispatch…'
+ c.series=await loadPrices(c)
+ if(id!==priceJob||!f.isConnected)return
+ ready=scenarioDay(c)
+}catch(error){if(id===priceJob&&f.isConnected)err(error.message);return}
+view=mainView[c.mode];priceOpen=c.mode==='tariff'||c.mode==='arbitrage'||!!c.series
+config=c;$('#output').hidden=false;$('#simError').textContent='';$('#output').style.opacity='1';$('#simExport').disabled=false;displayScenario(ready);playDay();$('#replayCard').scrollIntoView({block:'start'})}
+$('#simExport').onclick=()=>saveCSV('BESS-'+config.mode+'-'+(config.series?.date||'fixed')+'-simulation',['delivery_date,utc_start,interval_start,load_kW,pv_kW,baseline_grid_kW,grid_kW,battery_kW,end_soc_pct,price_EUR_MWh,charge_kWh,discharge_kWh,loss_kWh,curtailed_kW,baseline_EUR,net_cost_EUR,pv_direct_kW,pv_to_battery_kW,pv_used_kW,requested_battery_kW'+(config.mode==='arbitrage'?',export_kW,purchase_EUR,revenue_EUR,wear_EUR':''),...scenarioResult.rows.map((r,i)=>[config.series?.date||'',config.series?.points[i].utc||'',stampInterval(i),...Object.values(r).slice(1).map(v=>v.toFixed(7))].join(','))].join('\n'))
 displayScenario()}
 const euro=n=>new Intl.NumberFormat('en-IE',{style:'currency',currency:'EUR'}).format(n)
-function displayScenario(){
-stopReplay();positionDay=96;
-scenarioResult=runDay(config)
+function displayScenario(ready){
+stopReplay()
+scenarioResult=ready||scenarioDay(config)
+daySteps=scenarioResult.rows.length;positionDay=daySteps
+foot.textContent='Simulation · '+daySteps+' intervals · Synthetic demand and PV · No live control'
 let {rows,peak,total}=scenarioResult,c=config,last=rows.at(-1),miss=rows.filter(r=>r.grid>c.cap+.00001).length,base=total('baseCost'),cost=total('cost')
 let cards=[['Peak import',fmt(peak('grid')),'kW',fmt(peak('base'))+' kW baseline'],['Grid energy',fmt(total('grid')/4),'kWh',fmt(total('base')/4)+' kWh baseline'],['Cost savings',euro(base-cost),'',euro(cost)+' grid cost'],['End SOC',fmt(last.soc),'%',c.initial+'% at start']]
 const kwh=k=>fmt(total(k)/4)
@@ -66,16 +236,17 @@ if(c.mode==='solar')cards=[
  ['Curtailed PV',kwh('spill'),'kWh','Zero export']]
 if(c.mode==='peak')cards=[cards[0],['Peak reduction',fmt(peak('base')-peak('grid')),'kW',c.cap+' kW target'],['Above target',miss*15,'min',fmt(Math.max(0,peak('grid')-c.cap))+' kW max excess'],cards[3]]
 if(c.mode==='manual')cards=[['Charged',fmt(total('charge')),'kWh',fmt(rows.reduce((v,r)=>v+Math.max(0,-r.request)/4,0))+' kWh requested'],['Discharged',fmt(total('discharge')),'kWh',fmt(rows.reduce((v,r)=>v+Math.max(0,r.request)/4,0))+' kWh requested'],['Limited dispatch',rows.filter(r=>Math.abs(r.p-r.request)>1e-6).length*15,'min','Outside requested power'],cards[3]]
-$('#output').innerHTML=`<section class=cards>${cards.map(([n,v,u,s])=>'<article><div class=label>'+n+'</div><div class=num>'+v+' <small>'+u+'</small></div><p>'+s+'</p></article>').join('')}</section>
+if(c.mode==='arbitrage')cards=[['Net savings',euro(base-cost),'','vs no battery'],['Extra savings',euro(scenarioResult.benchmark.total('cost')-cost),'','vs time-of-use'],['Export revenue',euro(total('sales')),'',fmt(total('out')/4)+' kWh exported'],['End SOC',fmt(last.soc),'%',c.initial+'% at start']]
+$('#output').innerHTML=`${c.series||c.mode==='arbitrage'?marketInfo(c,scenarioResult):''}<section class=cards>${cards.map(([n,v,u,s])=>'<article><div class=label>'+n+'</div><div class=num>'+v+' <small>'+u+'</small></div><p>'+s+'</p></article>').join('')}</section>
 <article id=replayCard><div class=row><h2>${modes[c.mode]}</h2><select id=simSeries aria-label="Scenario chart"><option value=grid>Grid demand</option><option value=battery>Battery power & SOC</option><option value=site>Site load & available PV</option>${c.mode==='manual'?'<option value=schedule>Scheduled vs actual</option>':''}<option value=price>Import tariff</option></select></div>${transportHTML}
 <section id=batteryPanel><div class=row><b>Battery power & SOC</b><span id=nowMode></span></div><div class=legend id=batteryKeys></div><div class=chart id=batteryPlot></div></section>
 <section id=contextPanel><div id=targetReadout></div><div class=legend id=keys></div><div class=chart id=simPlot></div></section>
 <section id=modePanel hidden><div class=row><b id=modeTitle></b><span id=modeValue></span></div><div class=legend id=modeKeys></div><div class=chart id=modePlot></div><p id=modeHint></p></section>
-<section id=tariffPanel hidden><div class=row><b>Import tariff</b><strong id=currentRate></strong><button class=link id=closePrice aria-label="Close tariff chart">Close ×</button></div><div class=chart id=ratePlot></div></section>
+<section id=tariffPanel hidden><div class=row><b>${c.series?'DE–LU · '+c.series.date+(c.series.snapshot?' · Saved':''):'Import tariff'}</b><strong id=currentRate></strong><button class=link id=closePrice aria-label="Close tariff chart">Close ×</button></div><div class=chart id=ratePlot></div></section>
 ${c.mode==='peak'?'<p>Site load is total demand before PV and battery supply. Both grid curves include PV.</p><p class="'+(miss?'note':'')+'">'+(miss?'Grid import exceeded the target for '+miss*15+' minutes. Peak excess was '+fmt(peak('grid')-c.cap)+' kW.':'Grid import stayed within the '+c.cap+' kW target all day.')+'</p>':''}</article>
-<article><h2>Daily energy balance</h2><div class=table><table><tr><th>Metric</th><th>Without battery</th><th>With battery</th></tr>${[['Import cost',euro(base),euro(cost)],['PV curtailed',fmt(rows.reduce((s,r)=>s+Math.max(0,r.pv-r.load)/4,0)),fmt(total('spill')/4)],['Energy charged','—',fmt(total('charge'))],['Energy discharged','—',fmt(total('discharge'))],['Conversion losses','—',fmt(total('loss'))],['Stored energy change','—',fmt((last.soc-c.initial)*c.capacity/100)]].map(([n,b,a],i)=>'<tr><td>'+n+(i?' (kWh)':'')+'</td><td>'+b+'</td><td>'+a+'</td></tr>').join('')}</table></div>
-<p>Savings compare one day of grid purchases. A lower final SOC uses stored energy from before the day. A higher final SOC leaves energy for later.</p>
-<details><summary>Model assumptions</summary>Grid export is disabled. Unused PV is curtailed. The same AC power limit applies in both directions. Each direction uses the square root of the round-trip efficiency. Positive battery power means discharge. The model excludes auxiliary consumption, degradation, demand charges and taxes. Each run starts at the configured SOC, with no end-of-day SOC constraint.</details></article>`
+<article><h2>Daily energy balance</h2><div class=table><table><tr><th>Metric</th><th>Without battery</th><th>With battery</th></tr>${[[c.mode==='arbitrage'?'Net cost incl. wear':'Import cost',euro(base),euro(cost)],['PV curtailed',fmt(rows.reduce((s,r)=>s+Math.max(0,r.pv-r.load)/4,0)),fmt(total('spill')/4)],['Energy charged','—',fmt(total('charge'))],['Energy discharged','—',fmt(total('discharge'))],['Conversion losses','—',fmt(total('loss'))],['Stored energy change','—',fmt((last.soc-c.initial)*c.capacity/100)]].map(([n,b,a],i)=>'<tr><td>'+n+(i?' (kWh)':'')+'</td><td>'+b+'</td><td>'+a+'</td></tr>').join('')}</table></div>
+<p>Savings compare one delivery day. A lower final SOC uses stored energy from before the day. A higher final SOC leaves energy for later.</p>
+<details><summary>Model assumptions</summary>${c.mode==='arbitrage'?'The optimizer uses dynamic programming over 400 energy increments plus reference and constraint states. It assumes perfect forecasts. Battery exports earn the import price. PV serves demand first. Equivalent cycles use DC discharge divided by rated energy. The no-battery reference assumes unconstrained imports.':'Grid export is disabled.'} Unused PV is curtailed. The same AC power limit applies in both directions. Each direction uses the square root of the round-trip efficiency. Positive battery power means discharge. Auxiliary loads, network fees, taxes and demand charges are excluded. ${c.mode==='arbitrage'?'Wear is a user-defined cost per AC MWh discharged. The final SOC is enforced.':'No wear cost or final SOC constraint is applied.'}</details></article>`
 bindReplay()
 $('#simSeries').value=view
 $('#simSeries').onchange=e=>{
@@ -104,8 +275,8 @@ const secondary=priceOpen?drawPlot($('#ratePlot'),'price'):null
 paintCursor=(t,soc)=>{
  primary(t,soc)
  if(other)other(t,soc)
- const r=scenarioResult.rows[Math.min(95,Math.floor(t))]
- $('#targetReadout').textContent=context==='grid'&&config.mode==='peak'?'Site load '+fmt(r.load)+' kW · Grid import '+fmt(r.grid)+' kW · Target '+fmt(config.cap)+' kW':context==='schedule'?'Negative = charge · Positive = discharge · Requested '+fmt(scenarioResult.rows[Math.min(95,Math.floor(t))].request)+' kW':''
+ const r=scenarioResult.rows[Math.min(daySteps-1,Math.floor(t))]
+ $('#targetReadout').textContent=context==='grid'&&config.mode==='peak'?'Site load '+fmt(r.load)+' kW · Grid import '+fmt(r.grid)+' kW · Target '+fmt(config.cap)+' kW':context==='schedule'?'Negative = charge · Positive = discharge · Requested '+fmt(scenarioResult.rows[Math.min(daySteps-1,Math.floor(t))].request)+' kW':''
  if(comparison){
   comparison(t,soc)
   const kw=n=>fmt(n)+' kW'
@@ -114,7 +285,7 @@ paintCursor=(t,soc)=>{
  }
  if(secondary){
  secondary(t,soc)
- const row=scenarioResult.rows[Math.min(95,Math.floor(t))]
+ const row=scenarioResult.rows[Math.min(daySteps-1,Math.floor(t))]
  $('#currentRate').textContent=Number(row.price.toFixed(2))+' €/MWh'
  }
 }
@@ -124,25 +295,26 @@ function drawPlot(el,view){
 const name=el.id,local=id=>el.querySelector('#'+name+id)
 let a=scenarioResult.rows,w=el.clientWidth,h=el.clientHeight,W=w-80,H=h-48
 let sets={grid:[['base','Grid without battery','#587187'],['grid','Grid with battery','#235ff1']],battery:[['charging','Charge (kW)','#235ff1'],['discharging','Discharge (kW)','#c76708'],['soc','SOC (%)','#078462']],site:[['load','Site consumption','#235ff1'],['pv','Available PV','#e58b14']],allocation:[['direct','Direct to load','#079c78'],['pvCharge','To battery','#235ff1'],['spill','Curtailed','#e58b14']],schedule:[['p','Actual power','#235ff1'],['request','Requested power','#cc7821']],price:[['price','Import price','#7954de']]}[view].slice()
+if(view==='grid'&&config.mode==='arbitrage')sets.push(['out','Grid export','#9b55d3'])
 if(view==='grid'&&config.mode==='peak')sets.push(['load','Site load','#854ac5'],['cap','Import target','#d96108'])
 let get=(i,k)=>k==='cap'?config.cap:k==='charging'?Math.max(0,-a[i].p):k==='discharging'?Math.max(0,a[i].p):a[i][k],values=sets.flatMap(([k])=>k==='soc'?[]:a.map((_,i)=>get(i,k))),lo=Math.min(...values,0),hi=Math.max(...values,0)
 if(view==='allocation')hi=scenarioResult.peak('pv')
 if(hi===lo)hi=lo+1
-let x=i=>46+W*i/96,y=(v,k)=>14+H*(1-(k==='soc'?v/100:(v-lo)/(hi-lo))),unit=view==='price'?'€/MWh':'kW'
+let x=i=>46+W*i/daySteps,y=(v,k)=>14+H*(1-(k==='soc'?v/100:(v-lo)/(hi-lo))),unit=view==='price'?'€/MWh':'kW'
 if(view!=='price')$(view==='battery'?'#batteryKeys':name==='modePlot'?'#modeKeys':'#keys').innerHTML=sets.map(([k,n,c])=>'<span class=key><span class=line style="color:'+c+'"></span>'+n+(view==='allocation'?'<b id="flow'+k+'"></b>':'')+'</span>').join('')+(view==='battery'||view==='allocation'?'':'<span class=end>'+unit+'</span>')
 let s='',ticks=view==='price'?2:4
 for(let j=0;j<=ticks;j++){
 let cy=14+H*j/ticks
 s+='<path d="M46 '+cy+'h'+W+'" stroke="#e1e7f1" stroke-dasharray="4 4"/><text x="39" text-anchor="end" y="'+(cy+4)+'">'+Number((hi-(hi-lo)*j/ticks).toFixed(2))+'</text>'
 if(view==='battery')s+='<text x="'+(w-30)+'" y="'+(cy+4)+'">'+(100-j*25)+'%</text>'}
-for(let j=0;j<=96;j+=w<500?24:12)s+='<text x="'+x(j)+'" y="'+(h-8)+'" text-anchor="middle">'+clock(j)+'</text>'
+for(let j of [...Array(w<500?5:9)].map((_,i)=>Math.round(i*daySteps/(w<500?4:8))))s+='<text x="'+x(j)+'" y="'+(h-8)+'" text-anchor="middle">'+stampInterval(j)+'</text>'
 let axes=s;s=''
 if(view==='allocation'){
  a.forEach((r,i)=>{
   let floor=0
   for(const [k,n,color] of sets){
    const top=floor+r[k]
-   if(r[k]>0)s+='<rect x="'+x(i)+'" y="'+y(top)+'" width="'+(W/96+.1)+'" height="'+(y(floor)-y(top))+'" fill="'+color+'"/>'
+   if(r[k]>0)s+='<rect x="'+x(i)+'" y="'+y(top)+'" width="'+(W/daySteps+.1)+'" height="'+(y(floor)-y(top))+'" fill="'+color+'"/>'
    floor=top
   }
  })
@@ -150,7 +322,7 @@ if(view==='allocation'){
 if(view==='battery'&&k!=='soc'){
  a.forEach((r,i)=>{
   const power=get(i,k)
-  if(power>0)s+='<rect x="'+x(i)+'" y="'+y(power)+'" width="'+(W/96+.1)+'" height="'+(y(0)-y(power))+'" fill="'+c+'" fill-opacity=".72"/>'
+  if(power>0)s+='<rect x="'+x(i)+'" y="'+y(power)+'" width="'+(W/daySteps+.1)+'" height="'+(y(0)-y(power))+'" fill="'+c+'" fill-opacity=".72"/>'
  })
  continue
 }
@@ -160,14 +332,14 @@ s+='<path d="'+path+'" stroke="'+c+'" stroke-width="'+(k==='cap'?1.7:2.6)+'" fil
 el.innerHTML='<svg fill="#647289" font-size="11">'+axes+'<defs><clipPath id='+name+'elapsed><rect id='+name+'elapsedWidth x="46" y="10" height="'+(H+8)+'"/></clipPath></defs><g opacity=".17">'+s+'</g><g clip-path="url(#'+name+'elapsed)">'+s+'</g><path id='+name+'playhead stroke="#1b355c" stroke-width="1.5"/><g id='+name+'spots></g><path id='+name+'marker stroke="#8290a4"/></svg><div class=tip hidden></div>'
 const update=(t,soc)=>{
 let px=x(t)
-local('elapsedWidth').setAttribute('width',W*t/96+1)
-local('playhead').setAttribute('d',t===96?'':'M'+px+' 10v'+(H+8))
-local('spots').innerHTML=t===96||view==='allocation'?'':sets.filter(([k])=>k!=='cap'&&(view!=='battery'||k==='soc'||get(Math.floor(t),k)>0)).map(([k,n,c])=>'<circle cx="'+px+'" cy="'+y(k==='soc'?soc:get(Math.floor(t),k),k)+'" r="5" stroke="white" stroke-width="2" fill="'+c+'"/>').join('')
+local('elapsedWidth').setAttribute('width',W*t/daySteps+1)
+local('playhead').setAttribute('d',t===daySteps?'':'M'+px+' 10v'+(H+8))
+local('spots').innerHTML=t===daySteps||view==='allocation'?'':sets.filter(([k])=>k!=='cap'&&(view!=='battery'||k==='soc'||get(Math.floor(t),k)>0)).map(([k,n,c])=>'<circle cx="'+px+'" cy="'+y(k==='soc'?soc:get(Math.floor(t),k),k)+'" r="5" stroke="white" stroke-width="2" fill="'+c+'"/>').join('')
 }
-el.onpointermove=e=>{let i=Math.max(0,Math.min(95,Math.floor((e.clientX-el.getBoundingClientRect().left-46)/W*96))),t=el.querySelector('.tip');t.hidden=false;t.style.left=Math.max(0,Math.min(w-184,x(i)+5))+'px';t.innerHTML=clock(i)+' – '+clock(i+1)+sets.map(([k,n])=>'<br>'+n+' '+fmt(get(i,k))+(view==='battery'?'':' '+unit)).join('');local('marker').setAttribute('d','M'+x(i)+' 14v'+H)}
+el.onpointermove=e=>{let i=Math.max(0,Math.min(daySteps-1,Math.floor((e.clientX-el.getBoundingClientRect().left-46)/W*daySteps))),t=el.querySelector('.tip');t.hidden=false;t.style.left=Math.max(0,Math.min(w-184,x(i)+5))+'px';t.innerHTML=stampInterval(i)+' – '+stampInterval(i+1)+sets.map(([k,n])=>'<br>'+n+' '+fmt(get(i,k))+(view==='battery'?'':' '+unit)).join('');local('marker').setAttribute('d','M'+x(i)+' 14v'+H)}
 el.onpointerleave=()=>{el.querySelector('.tip').hidden=true;local('marker').removeAttribute('d')}
 return update}
-const normalHead=$('.heading'),scenarioFoot='Synthetic scenarios · 96 intervals · Zero grid export · No live control'
+const normalHead=$('.heading'),scenarioFoot='Synthetic site · No live control'
 render=function(){
 stopReplay()
 normalHead.hidden=page===3
@@ -189,7 +361,7 @@ const transportHTML=`<section id=transport>
 <div><span>Battery SOC</span><b id=nowSoc></b><div class=track><i id=socFill></i></div></div>
 <div><span>Charge power</span><b id=nowCharge></b></div>
 <div><span>Discharge power</span><b id=nowDischarge></b></div>
-<div><span>Grid import</span><b id=nowGrid></b></div>
+<div><span id=gridDirection>Grid import</span><b id=nowGrid></b></div>
 <div><span>Site demand</span><b id=nowLoad></b></div>
 <div><span>Available PV</span><b id=nowPV></b></div>
 </div></section>`
@@ -201,16 +373,18 @@ document.head.insertAdjacentHTML('beforeend',`<style>
 @media(max-width:500px){#transport{padding:10px}.playbar button,#playSpeed{padding:6px;font-size:12px}#playPause{min-width:72px}#simTime{font-size:14px}.readings{gap:9px}.readings span{font-size:11px}}
 </style>`)
 function paintReplay(){
- let t=positionDay,i=Math.min(95,Math.floor(t)),rows=scenarioResult.rows,r=rows[i],start=i?rows[i-1].soc:config.initial,soc=start+(r.soc-start)*(t-i),minute=Math.floor(t*15)
+ let t=positionDay,i=Math.min(daySteps-1,Math.floor(t)),rows=scenarioResult.rows,r=rows[i],start=i?rows[i-1].soc:config.initial,soc=start+(r.soc-start)*(t-i),minute=Math.floor(t*15)
  let time=String(Math.floor(minute/60)).padStart(2,'0')+':'+String(minute%60).padStart(2,'0')
+ if(config.series)time=t>=daySteps?'24:00':berlinClock(Date.parse(config.series.points[0].utc)+minute*60000)+(daySteps===100&&r.hour>=2&&r.hour<3?(i<12?' CEST':' CET'):'')
  $('#simTime').textContent=time
- $('#scrub').value=minute
+ $('#scrub').max=daySteps*15;$('#scrub').value=minute
  $('#scrub').setAttribute('aria-valuetext',time)
  $('#nowSoc').textContent=fmt(soc)+'%'
  $('#socFill').style.width=soc+'%'
+ $('#gridDirection').textContent=r.out>1e-7?'Grid export':'Grid import'
  $('#nowMode').textContent=Math.abs(r.p)<1e-7?'Idle':r.p>0?'Discharging':'Charging'
- for(let [key,value] of [['Charge',Math.max(0,-r.p)],['Discharge',Math.max(0,r.p)],['Grid',r.grid],['Load',r.load],['PV',r.pv]])$('#now'+key).textContent=fmt(value)+' kW'
- $('#playPause').textContent=frameID?'Ⅱ Pause':t>=96?'▶ Replay':'▶ Play'
+ for(let [key,value] of [['Charge',Math.max(0,-r.p)],['Discharge',Math.max(0,r.p)],['Grid',r.out>1e-7?r.out:r.grid],['Load',r.load],['PV',r.pv]])$('#now'+key).textContent=fmt(value)+' kW'
+ $('#playPause').textContent=frameID?'Ⅱ Pause':t>=daySteps?'▶ Replay':'▶ Play'
  paintCursor(t,soc)
 }
 function stopReplay(){
@@ -218,12 +392,12 @@ function stopReplay(){
 }
 function playDay(){
  stopReplay()
- if(positionDay>=96)positionDay=0
+ if(positionDay>=daySteps)positionDay=0
  lastFrame=performance.now()
  function tick(now){
-  positionDay=Math.min(96,positionDay+Math.max(0,now-lastFrame)*rate/250)
+  positionDay=Math.min(daySteps,positionDay+Math.max(0,now-lastFrame)*rate/250)
   lastFrame=now
-  frameID=positionDay<96?requestAnimationFrame(tick):0
+  frameID=positionDay<daySteps?requestAnimationFrame(tick):0
   paintReplay()
  }
  frameID=requestAnimationFrame(tick)
@@ -231,7 +405,7 @@ function playDay(){
 }
 function bindReplay(){
  $('#playPause').onclick=()=>{if(frameID){stopReplay();paintReplay()}else playDay()}
- $('#finishDay').onclick=()=>{stopReplay();positionDay=96;paintReplay()}
+ $('#finishDay').onclick=()=>{stopReplay();positionDay=daySteps;paintReplay()}
  $('#scrub').oninput=e=>{stopReplay();positionDay=+e.target.value/15;paintReplay()}
  $('#playSpeed').value=String(rate)
  $('#playSpeed').onchange=e=>rate=+e.target.value
